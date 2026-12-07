@@ -78,7 +78,7 @@ func keysFromKR(t *testing.T, name string) (key, keyID string) {
 
 func recipients() [][][]byte {
 	f, _ := os.ReadFile(HOME + "/.strongbox_identity")
-	r := regexp.MustCompile(`(?m)^.*public key.*(age.*)$`)
+	r := regexp.MustCompile(`(?m)^# public key: (age\S+)$`)
 	return r.FindAllSubmatch(f, -1)
 }
 

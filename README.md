@@ -68,8 +68,25 @@ If both identity / key files are present in the same directory,
    location using `-identity-file` flag or setting `$HOME` envvar.
    The generated public key is printed when the command completes:
    ```console
-   public key: agexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+   public key: age1pq1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...
    ```
+   New keys are post-quantum (`age1pq1...`, with private keys
+   `AGE-SECRET-KEY-PQ-1...`) and are about 2000 characters long, so
+   `.strongbox_recipient` holds a single long line. Files encrypted to such
+   a key can only be decrypted by a strongbox built against age v1.3.0 or later.
+
+   Upgrade strongbox everywhere the identity file is used *before* adding a
+   post-quantum key to it, or generate the key into its own file with
+   `-identity-file`. Older strongbox reads an identity file as a whole and stops
+   at the first key it does not recognise, so one post-quantum key makes it fail
+   to decrypt every age file for that identity, including the classic ones it
+   could read the day before - silently, by copying ciphertext through. That is
+   how a CI job ends up deploying encrypted files as if they were plaintext.
+
+   Legacy keys (`age1...`, private key `AGE-SECRET-KEY-1...`) keep working for
+   both encryption and decryption, but age considers them unsafe against future
+   quantum computers, see https://age-encryption.org/pq-warning.
+
 4. Add this public key in the file `.strongbox_recipient` in your repository
    (https://github.com/FiloSottile/age?tab=readme-ov-file#recipient-files).
    This can be in the same directory as the protected resource(s) or any parent
@@ -123,14 +140,32 @@ $ git diff-index -p master
 
 ## Key rotation
 
-To rotate keys, update the `.strongbox_recipient` with the new value, then
-`touch` all files/directories covered by `.gitattributes`. All affected files
-should now show up as "modified".
+To rotate keys, replace the value in `.strongbox_recipient` with the new
+recipient, then `touch` all files/directories covered by `.gitattributes`. All
+affected files should now show up as "modified".
+
+Replace the recipient, do not append a second key: age refuses to encrypt to a
+file that mixes a legacy `age1...` and a post-quantum `age1pq1...` recipient
+with `incompatible recipients: can't mix post-quantum and classic recipients`,
+because the file would only be as strong as the weakest recipient. A repository
+that lists several recipients needs all of them replaced in the same commit.
+
+Re-encrypting only protects the revisions made after it. The blobs already in
+history stay encrypted to the legacy key, so keep that identity for as long as
+the history matters: checking out an old revision, bisecting, reverting and the
+merge driver all need it to read that ciphertext.
+
+Re-encrypting also does not undo the exposure. Ciphertext an attacker has
+already recorded stays readable by a future quantum computer, so secrets that
+have to outlive that need rotating themselves, not just re-encrypting.
 
 ## Security
 
 Strongbox uses [age](https://github.com/FiloSottile/age) and SIV-AES as defined
 in rfc5297.
+
+Keys generated with `-gen-identity` are post-quantum (ML-KEM-768 combined with
+X25519), and legacy X25519 keys are still supported.
 
 ## Testing
 
