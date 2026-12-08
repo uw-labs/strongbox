@@ -36,3 +36,4 @@ brews:
     repository:
       owner: uw-labs
       name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
