@@ -20,6 +20,14 @@ release:
     owner: uw-labs
     name: strongbox
 
+changelog:
+  filters:
+    # Dependency bumps carry no information for the people reading the release.
+    exclude:
+      - '^Bump '
+      - '^chore\(deps'
+      - '^build\(deps'
+
 archives:
   - ids:
       - main
