@@ -137,79 +137,200 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+const ageEncryptedHeader = "-----BEGIN AGE ENCRYPTED FILE-----"
+
+type mergeTestMode struct {
+	name   string
+	useAge bool
+	header string
+}
+
+var mergeTestModes = []mergeTestMode{
+	{name: "siv", header: "STRONGBOX ENCRYPTED RESOURCE"},
+	{name: "age", useAge: true, header: ageEncryptedHeader},
+}
+
 func TestMergeDriverMerge(t *testing.T) {
-	testMergeDriver(t, "merge")
+	for _, mode := range mergeTestModes {
+		t.Run(mode.name, func(t *testing.T) {
+			testMergeDriver(t, "merge", mode)
+		})
+	}
 }
 
 func TestMergeDriverRebase(t *testing.T) {
-	testMergeDriver(t, "rebase")
+	for _, mode := range mergeTestModes {
+		t.Run(mode.name, func(t *testing.T) {
+			testMergeDriver(t, "rebase", mode)
+		})
+	}
 }
 
-func testMergeDriver(t *testing.T, mergeOrRebase string) {
-	repoDir := HOME + "/test-merge-driver-" + mergeOrRebase + "/"
-	secDir := "secrets/dir0/"
-	secFileName := "sec0"
-	secFilePath := secDir + secFileName
-	secVal := "secret123wallaby"
-	_, keyID := keysFromKR(t, "test00")
-	ga := "secrets/* filter=strongbox diff=strongbox merge=strongbox"
-	branch1 := "branch-1"
-	branch2 := "branch-2"
+// The merge tests keep the secret directly under secrets/ because the
+// `secrets/*` gitattributes pattern does not match files in subdirectories.
+const mergeDriverGitAttributes = "secrets/* filter=strongbox diff=strongbox merge=strongbox"
 
+func setupMergeTestRepo(t *testing.T, repoDir, content string, mode mergeTestMode) {
+	t.Helper()
 	setupRepo(repoDir)
-
-	assertWriteFile(t, repoDir+"/.gitattributes", []byte(ga), 0644)
-	assertWriteFile(t, repoDir+"/.strongbox-keyid", []byte(keyID), 0644)
-	assertCommand(t, repoDir, "mkdir", "-p", secDir)
-	assertCommand(t, repoDir, "ls", "-a", "-l")
-
-	assertWriteFile(t, repoDir+secFilePath, []byte(secVal), 0644)
+	assertWriteFile(t, repoDir+"/.gitattributes", []byte(mergeDriverGitAttributes), 0644)
+	if mode.useAge {
+		assertWriteFile(t, repoDir+"/.strongbox_recipient", recipients()[0][1], 0644)
+	} else {
+		_, keyID := keysFromKR(t, "test00")
+		assertWriteFile(t, repoDir+"/.strongbox-keyid", []byte(keyID), 0644)
+	}
+	assertCommand(t, repoDir, "mkdir", "-p", "secrets")
+	assertWriteFile(t, repoDir+"/secrets/sec0", []byte(content), 0644)
 	assertCommand(t, repoDir, "git", "add", ".")
-	assertCommand(t, repoDir, "git", "commit", "-m", "first commit")
+	assertCommand(t, repoDir, "git", "commit", "-m", "base")
+}
 
-	// create branch-1 and update secret file
-	assertCommand(t, repoDir, "git", "checkout", "-b", branch1)
-	assertWriteFile(t, repoDir+secFilePath, []byte(secVal+branch1), 0644)
+func assertCommittedSecretEncrypted(t *testing.T, repoDir, secretPath, header string) {
+	t.Helper()
+	committed, _ := command(repoDir, "git", "show", "HEAD:"+secretPath)
+	assert.Contains(t, string(committed), header)
+	assert.NotContains(t, string(committed), "line1")
+}
+
+func testMergeDriver(t *testing.T, mergeOrRebase string, mode mergeTestMode) {
+	repoDir := HOME + "/test-merge-driver-" + mergeOrRebase + "-" + mode.name + "/"
+	secFilePath := "secrets/sec0"
+
+	const (
+		baseContent   = "line1=base\nline2=base\nline3=base\nline4=base\nline5=base\n"
+		mainContent   = "line1=main\nline2=base\nline3=base\nline4=base\nline5=base\n"
+		branchContent = "line1=base\nline2=base\nline3=base\nline4=base\nline5=branch1\n"
+		merged        = "line1=main\nline2=base\nline3=base\nline4=base\nline5=branch1\n"
+	)
+
+	setupMergeTestRepo(t, repoDir, baseContent, mode)
+
+	assertCommand(t, repoDir, "git", "checkout", "-b", "branch-1")
+	assertWriteFile(t, repoDir+"/"+secFilePath, []byte(branchContent), 0644)
 	assertCommand(t, repoDir, "git", "add", ".")
-	assertCommand(t, repoDir, "git", "commit", "-m", "updated secret")
+	assertCommand(t, repoDir, "git", "commit", "-m", "branch change")
 
 	assertCommand(t, repoDir, "git", "checkout", defaultBranch)
-
-	// test 1: merge/rebase with conflict
-	// create branch-2 and update secret file
-	assertCommand(t, repoDir, "git", "checkout", "-b", branch2)
-	assertWriteFile(t, repoDir+secFilePath, []byte(secVal+branch2), 0644)
+	assertWriteFile(t, repoDir+"/"+secFilePath, []byte(mainContent), 0644)
 	assertCommand(t, repoDir, "git", "add", ".")
-	assertCommand(t, repoDir, "git", "commit", "-m", "updated secret")
+	assertCommand(t, repoDir, "git", "commit", "-m", "main change")
 
-	// while on branch2 try merge/rebase branch1
-	command(repoDir, "git", mergeOrRebase, branch1)
+	assertCommand(t, repoDir, "git", mergeOrRebase, "branch-1")
 
 	out, _ := command(repoDir, "cat", secFilePath)
-	if mergeOrRebase == "merge" {
-		assert.Equal(t, string(out), "<<<<<<< HEAD\n"+secVal+branch2+"\n=======\n"+secVal+branch1+"\n>>>>>>> "+branch1+"\n")
-	} else {
-		assert.Contains(t, string(out), "<<<<<<< HEAD\n"+secVal+branch1+"\n=======\n"+secVal+branch2+"\n>>>>>>> ")
-	}
+	assert.Equal(t, merged, string(out))
+
+	// the committed blob must stay encrypted even though the working tree is plaintext
+	assertCommittedSecretEncrypted(t, repoDir, secFilePath, mode.header)
+}
+
+func testMergeDriverConflict(t *testing.T, mergeOrRebase string, mode mergeTestMode) {
+	repoDir := HOME + "/test-merge-driver-conflict-" + mergeOrRebase + "-" + mode.name + "/"
+	secFilePath := "secrets/sec0"
+
+	setupMergeTestRepo(t, repoDir, "line1=base\n", mode)
+
+	assertCommand(t, repoDir, "git", "checkout", "-b", "branch-1")
+	assertWriteFile(t, repoDir+"/"+secFilePath, []byte("line1=branch1\n"), 0644)
+	assertCommand(t, repoDir, "git", "add", ".")
+	assertCommand(t, repoDir, "git", "commit", "-m", "branch change")
+
+	assertCommand(t, repoDir, "git", "checkout", defaultBranch)
+	assertWriteFile(t, repoDir+"/"+secFilePath, []byte("line1=main\n"), 0644)
+	assertCommand(t, repoDir, "git", "add", ".")
+	assertCommand(t, repoDir, "git", "commit", "-m", "main change")
+
+	command(repoDir, "git", mergeOrRebase, "branch-1")
+
+	out, _ := command(repoDir, "cat", secFilePath)
+	// Marker labels contain commit refs, so assert the exact output structure
+	// while allowing either side to appear first.
+	assert.Regexp(t, regexp.MustCompile(`^<{7} .+\n(?:line1=main\n={7}\nline1=branch1|line1=branch1\n={7}\nline1=main)\n>{7} .+\n$`), string(out))
 	command(repoDir, "git", mergeOrRebase, "--abort")
+}
 
-	// test 2: merge/rebase without conflict
-	command(repoDir, "git", "checkout", defaultBranch)
-	command(repoDir, "git", "branch", "-D", branch2)
-	// update secret same as branch1 to avoid conflict
-	assertWriteFile(t, repoDir+secFilePath, []byte(secVal+branch1), 0644)
+func TestMergeDriverConflict(t *testing.T) {
+	for _, mode := range mergeTestModes {
+		t.Run(mode.name, func(t *testing.T) {
+			testMergeDriverConflict(t, "merge", mode)
+			testMergeDriverConflict(t, "rebase", mode)
+		})
+	}
+}
+
+func TestMergeDriverCherryPick(t *testing.T) {
+	for _, mode := range mergeTestModes {
+		t.Run(mode.name, func(t *testing.T) {
+			repoDir := HOME + "/test-merge-driver-cherry-pick-" + mode.name + "/"
+			secFilePath := "secrets/sec0"
+
+			const (
+				baseContent   = "line1=base\nline2=base\nline3=base\nline4=base\nline5=base\n"
+				featureChange = "line1=base\nline2=base\nline3=base\nline4=base\nline5=feature\n"
+				mainChange    = "line1=main\nline2=base\nline3=base\nline4=base\nline5=base\n"
+				merged        = "line1=main\nline2=base\nline3=base\nline4=base\nline5=feature\n"
+			)
+
+			setupMergeTestRepo(t, repoDir, baseContent, mode)
+
+			assertCommand(t, repoDir, "git", "checkout", "-b", "feature")
+			assertWriteFile(t, repoDir+"/"+secFilePath, []byte(featureChange), 0644)
+			assertCommand(t, repoDir, "git", "add", ".")
+			assertCommand(t, repoDir, "git", "commit", "-m", "feature change")
+
+			assertCommand(t, repoDir, "git", "checkout", defaultBranch)
+			assertWriteFile(t, repoDir+"/"+secFilePath, []byte(mainChange), 0644)
+			assertCommand(t, repoDir, "git", "add", ".")
+			assertCommand(t, repoDir, "git", "commit", "-m", "main change")
+
+			assertCommand(t, repoDir, "git", "cherry-pick", "feature")
+			out, _ := command(repoDir, "cat", secFilePath)
+			assert.Equal(t, merged, string(out))
+
+			assertCommittedSecretEncrypted(t, repoDir, secFilePath, mode.header)
+		})
+	}
+}
+
+func TestMergeDriverMissingKey(t *testing.T) {
+	repoDir := HOME + "/test-merge-driver-missing-key/"
+	secFilePath := "secrets/sec0"
+	mode := mergeTestMode{name: "age", useAge: true, header: ageEncryptedHeader}
+
+	const (
+		baseContent   = "line1=base\nline2=base\nline3=base\nline4=base\nline5=base\n"
+		mainContent   = "line1=main\nline2=base\nline3=base\nline4=base\nline5=base\n"
+		branchContent = "line1=base\nline2=base\nline3=base\nline4=base\nline5=branch1\n"
+	)
+
+	setupMergeTestRepo(t, repoDir, baseContent, mode)
+
+	assertCommand(t, repoDir, "git", "checkout", "-b", "branch-1")
+	assertWriteFile(t, repoDir+"/"+secFilePath, []byte(branchContent), 0644)
 	assertCommand(t, repoDir, "git", "add", ".")
-	assertCommand(t, repoDir, "git", "commit", "-m", "updated secret")
+	assertCommand(t, repoDir, "git", "commit", "-m", "branch change")
 
-	assertCommand(t, repoDir, "git", "checkout", "-b", branch2)
-	assertWriteFile(t, repoDir+secFilePath, []byte(secVal+branch1+"\n"+secVal+branch2), 0644)
+	assertCommand(t, repoDir, "git", "checkout", defaultBranch)
+	assertWriteFile(t, repoDir+"/"+secFilePath, []byte(mainContent), 0644)
 	assertCommand(t, repoDir, "git", "add", ".")
-	assertCommand(t, repoDir, "git", "commit", "-m", "updated secret")
+	assertCommand(t, repoDir, "git", "commit", "-m", "main change")
 
-	// while on branch2 try merge/rebase branch1
-	command(repoDir, "git", mergeOrRebase, branch1)
-	out, _ = command(repoDir, "cat", secFilePath)
-	assert.Equal(t, string(out), secVal+branch1+"\n"+secVal+branch2)
+	assertCommand(t, "/", "rm", repoDir+"/.strongbox_recipient")
+
+	headBefore, _ := command(repoDir, "git", "rev-parse", "HEAD")
+	out, mergeErr := command(repoDir, "git", "merge", "branch-1")
+
+	assert.Error(t, mergeErr, "merge should fail without a recipient")
+	assert.NotContains(t, string(out), "Automatic merge went well")
+
+	headAfter, _ := command(repoDir, "git", "rev-parse", "HEAD")
+	assert.Equal(t, string(headBefore), string(headAfter), "merge should not create a commit")
+
+	indexed, indexErr := command(repoDir, "git", "show", ":"+secFilePath)
+	assert.NoError(t, indexErr)
+	assert.Contains(t, string(indexed), mode.header)
+	assert.NotContains(t, string(indexed), "line1")
 }
 
 func TestSimpleEnc(t *testing.T) {

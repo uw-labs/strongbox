@@ -52,35 +52,49 @@ func ageFileToRecipient(filename string) ([]age.Recipient, error) {
 	return age.ParseRecipients(file)
 }
 
-func ageEncrypt(w io.Writer, r []age.Recipient, in []byte, f string) {
+func ageEncrypt(w io.Writer, r []age.Recipient, in []byte, f string) error {
 	// We have to do check the following because age's encryption is non
 	// deterministic
 	//
 	// if there's no difference between the decrypted version of the file
 	// at HEAD and the new contents AND file's recipient hasn't changed, do
 	// not re-encrypt
-	if agePlaintextEqual(in, f) && !ageRecipientChanged(f) {
-		fah := ageFileAtHEAD(f)
-		if _, err := io.Copy(w, bytes.NewReader(fah)); err != nil {
-			log.Fatal(err)
+	plaintextEqual, err := agePlaintextEqual(in, f)
+	if err != nil {
+		return err
+	}
+	if plaintextEqual {
+		recipientChanged, err := ageRecipientChanged(f)
+		if err != nil {
+			return err
 		}
-		return
+		if !recipientChanged {
+			fah, err := ageFileAtHEAD(f)
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(w, bytes.NewReader(fah)); err != nil {
+				return err
+			}
+			return nil
+		}
 	}
 
 	armorWriter := armor.NewWriter(w)
 	wc, err := age.Encrypt(armorWriter, r...)
 	if err != nil {
-		log.Fatalf("Failed to create encrypted file: %v", err)
+		return fmt.Errorf("Failed to create encrypted file: %w", err)
 	}
 	if _, err := io.Copy(wc, bytes.NewReader(in)); err != nil {
-		log.Fatal(err)
+		return err
 	}
 	if err := wc.Close(); err != nil {
-		log.Fatalf("Failed to close encrypted file: %v", err)
+		return fmt.Errorf("Failed to close encrypted file: %w", err)
 	}
 	if err := armorWriter.Close(); err != nil {
-		log.Fatalf("Failed to close armor: %v", err)
+		return fmt.Errorf("Failed to close armor: %w", err)
 	}
+	return nil
 }
 
 func ageDecrypt(w io.Writer, in []byte) {
@@ -115,48 +129,54 @@ func ageDecrypt(w io.Writer, in []byte) {
 	}
 }
 
-func agePlaintextEqual(in []byte, f string) bool {
+func agePlaintextEqual(in []byte, f string) (bool, error) {
 	command := []string{"cat-file", "-e", fmt.Sprintf("HEAD:%s", f)}
 	cmd := exec.Command("git", command...)
 	// if git cat-file -e fails, then the file doesn't exist at HEAD, so it's new,
 	// meaning we need to encrypt it for the first time
 	if _, err := cmd.CombinedOutput(); err != nil {
-		return false
+		return false, nil
 	}
 
-	fileAtHEAD := ageFileAtHEAD(f)
+	fileAtHEAD, err := ageFileAtHEAD(f)
+	if err != nil {
+		return false, err
+	}
 	// potentially re-encrypting SIV file
 	if !strings.HasPrefix(string(fileAtHEAD), armor.Header) {
-		return false
+		return false, nil
 	}
 	var plaintext bytes.Buffer
 	ageDecrypt(&plaintext, fileAtHEAD)
-	return bytes.Equal(plaintext.Bytes(), in)
+	return bytes.Equal(plaintext.Bytes(), in), nil
 }
 
-func ageFileAtHEAD(f string) []byte {
+func ageFileAtHEAD(f string) ([]byte, error) {
 	command := []string{"cat-file", "-p", fmt.Sprintf("HEAD:%s", f)}
 	cmd := exec.Command("git", command...)
 	fileAtHEAD, err := cmd.CombinedOutput()
 	if err != nil {
-		log.Fatal(err)
+		return nil, fmt.Errorf("failed to read HEAD:%s: %w: %s", f, err, strings.TrimSpace(string(fileAtHEAD)))
 	}
-	return fileAtHEAD
+	return fileAtHEAD, nil
 }
 
-func ageRecipientChanged(filename string) bool {
+func ageRecipientChanged(filename string) (bool, error) {
 	path := filepath.Dir(filename)
 	for {
 		if fi, err := os.Stat(path); err == nil && fi.IsDir() {
 			ageRecipientFilename := filepath.Join(path, recipientFilename)
 			// If we found `.strongbox_recipient` - compare it with HEAD version
 			if keyFile, err := os.Stat(ageRecipientFilename); err == nil && !keyFile.IsDir() {
-				fah := ageFileAtHEAD(ageRecipientFilename)
+				fah, err := ageFileAtHEAD(ageRecipientFilename)
+				if err != nil {
+					return false, err
+				}
 				fod, err := os.ReadFile(ageRecipientFilename)
 				if err != nil {
-					log.Fatalf("Failed to open private keys file: %v", err)
+					return false, fmt.Errorf("failed to open recipient file: %w", err)
 				}
-				return !bytes.Equal(fah, fod)
+				return !bytes.Equal(fah, fod), nil
 			}
 		}
 		if path == "." {
@@ -165,5 +185,5 @@ func ageRecipientChanged(filename string) bool {
 		path = filepath.Dir(path)
 	}
 
-	return false
+	return false, nil
 }

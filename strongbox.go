@@ -263,29 +263,39 @@ func clean(r io.Reader, w io.Writer, filename string) {
 		}
 		return
 	}
-	// File is plaintext and needs to be encrypted, get the recipient or a
-	// key, fail on error
-	recipient, key, err := findRecipients(filename)
+	// File is plaintext and needs to be encrypted
+	out, err := encryptBytes(in, filename)
 	if err != nil {
 		log.Fatal(err)
 	}
+	if _, err := io.Copy(w, bytes.NewReader(out)); err != nil {
+		log.Fatal(err)
+	}
+}
 
-	// found recipient file and plaintext differs from HEAD
+// encryptBytes encrypts plaintext using the recipient or key configured for
+// filename. filename must be a repository-relative path so that recipient
+// lookup and HEAD comparisons resolve correctly.
+func encryptBytes(in []byte, filename string) ([]byte, error) {
+	recipient, key, err := findRecipients(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	var out bytes.Buffer
 	if recipient != nil {
-		ageEncrypt(w, recipient, in, filename)
+		if err := ageEncrypt(&out, recipient, in, filename); err != nil {
+			return nil, err
+		}
 	}
 	if key != nil {
-		// encrypt the file, fail on error
-		out, err := encrypt(in, key)
+		encrypted, err := encrypt(in, key)
 		if err != nil {
-			log.Fatal(err)
+			return nil, err
 		}
-		// write out encrypted file, fail on error
-		_, err = io.Copy(w, bytes.NewReader(out))
-		if err != nil {
-			log.Fatal(err)
-		}
+		out.Write(encrypted)
 	}
+	return out.Bytes(), nil
 }
 
 // Called by git on `git checkout`
@@ -346,7 +356,7 @@ func mergeFile() int {
 	current := mergeFileFlags[1]    // %A
 	other := mergeFileFlags[2]      // %B
 	markerSize := mergeFileFlags[3] // %L
-	_ = mergeFileFlags[4]           // %P
+	path := mergeFileFlags[4]       // %P
 	label1 := mergeFileFlags[5]     // %S
 	label2 := mergeFileFlags[6]     // %X
 	label3 := mergeFileFlags[7]     // %Y
@@ -392,25 +402,38 @@ func mergeFile() int {
 	// If the merge was clean, the exit value is 0.
 	mergeErr := cmd.Run()
 
+	exitCode := 0
+	if mergeErr != nil {
+		var execError *exec.ExitError
+		if errors.As(mergeErr, &execError) {
+			fmt.Println(errOut.String())
+			exitCode = execError.ExitCode()
+		} else {
+			log.Printf("git merge-file failed: %s  %s", errOut.String(), mergeErr)
+			exitCode = -1
+		}
+	}
+
 	// write merged value if produced
 	if stdOut.Len() > 0 {
-		if err := os.WriteFile(current, stdOut.Bytes(), 0644); err != nil {
+		merged := stdOut.Bytes()
+		if exitCode == 0 {
+			// Git stores %A's content as the merge result without running the
+			// clean filter, so a clean merge must be encrypted here. On conflict
+			// the file stays plaintext with markers for the user to resolve.
+			merged, err = encryptBytes(merged, path)
+			if err != nil {
+				log.Printf("failed to encrypt merged file: %s", err)
+				return -1
+			}
+		}
+		if err := os.WriteFile(current, merged, 0644); err != nil {
 			log.Printf("failed to write merged file: %s", err)
 			return -1
 		}
 	}
 
-	// match exit code of `git merge-file` command
-	if mergeErr != nil {
-		var execError *exec.ExitError
-		if errors.As(mergeErr, &execError) {
-			fmt.Println(errOut.String())
-			return execError.ExitCode()
-		}
-		log.Printf("git merge-file failed: %s  %s", errOut.String(), mergeErr)
-		return -1
-	}
-	return 0
+	return exitCode
 }
 
 func smudgeToFile(filename string) (string, error) {
